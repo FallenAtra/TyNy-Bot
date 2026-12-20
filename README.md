@@ -36,6 +36,18 @@ Check the current model name in Google AI Studio and set `LLM_MODEL` if the defa
 If Telegram or the LLM API is blocked on your network, use a VPN that routes all traffic.
 If your VPN app only exposes a local proxy, set `PROXY_URL` (for example `socks5://127.0.0.1:10808`).
 
+## Backup models (automatic fallback)
+
+Free API tiers run out quickly. You can list backup models in `.env`
+(`LLM_FALLBACK_1_*`, `LLM_FALLBACK_2_*`, ... see `.env.example`). When the main model returns a rate
+limit, a server error or another API error, the bot tries the next model in the list and skips the
+failing one for `PROVIDER_COOLDOWN_SECONDS` (15 minutes by default), then tries it again.
+`/status` shows the models and which one answered last.
+
+Notes: every tool call is a separate request to the model, so one question can use several requests.
+Conversation history that already contains tool calls is converted to plain OpenAI format before it is
+sent to a different model.
+
 ## How it works
 
 `bot.py` receives messages (aiogram 3) and drops everyone who is not on the allow-list.

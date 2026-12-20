@@ -110,6 +110,10 @@ def build_dispatcher(settings, agent: Agent, store: Store) -> Dispatcher:
     async def cmd_chatid(message: Message):
         await message.answer(f"Group chat ID: {message.chat.id}")
 
+    @dp.message(Command("status"))
+    async def cmd_status(message: Message):
+        await message.answer(agent.status_text())
+
     @dp.message(F.text & ~F.text.startswith("/"))
     async def on_text(message: Message):
         if message.chat.type != "private":
