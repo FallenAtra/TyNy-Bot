@@ -50,7 +50,7 @@ sent to a different model.
 
 ## How it works
 
-`bot.py` receives messages (aiogram 3) and drops everyone who is not on the allow-list.
+`bot.py` receives messages (`python-telegram-bot` 22) and drops everyone who is not on the allow-list.
 In groups, it processes plain text only when it is a reply to the bot, and its answer
 is sent as a reply to that message.
 `agent.py` sends the conversation and the tool definitions in `tools.py` to the model.

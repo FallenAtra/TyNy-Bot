@@ -186,9 +186,9 @@ class Agent:
                 # Only the plain conversation is remembered, not the tool traffic or the notice.
                 self.store.add_message(chat_id, "user", text)
                 self.store.add_message(chat_id, "assistant", answer)
-                if used_fallback and self.settings.show_fallback_notice:
-                    answer += f"\n\n(این جواب از مدل پشتیبان {provider_name} اومد)"
-                return answer
+            if used_fallback and self.settings.show_fallback_notice:
+               answer         
+            return answer
 
             produced_by = provider_name
             messages.append(message.model_dump(exclude_none=True))

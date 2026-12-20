@@ -1,14 +1,13 @@
-"""Private Telegram AI agent (aiogram 3)."""
+"""Private Telegram AI agent (python-telegram-bot)."""
 import asyncio
 import logging
 import time
 
-from aiogram import BaseMiddleware, Bot, Dispatcher, F
-from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.exceptions import TelegramForbiddenError, TelegramServerError
-from aiogram.filters import Command, CommandStart
-from aiogram.types import Message
-from aiogram.utils.chat_action import ChatActionSender
+from telegram import Bot, Update
+from telegram.constants import ChatAction
+from telegram.error import Forbidden
+from telegram.ext import Application, ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.request import HTTPXRequest
 
 from agent import Agent
 from config import load_settings
@@ -39,22 +38,6 @@ def split_message(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
     return chunks or [""]
 
 
-class AllowedUsersOnly(BaseMiddleware):
-    """Silently ignore everyone who is not on the allow-list (except /id)."""
-
-    def __init__(self, allowed: frozenset):
-        self.allowed = allowed
-
-    async def __call__(self, handler, event: Message, data):
-        user = event.from_user
-        if user and user.id in self.allowed:
-            return await handler(event, data)
-        if event.text and event.text.split()[0].split("@")[0] == "/id":
-            return await handler(event, data)
-        log.warning("ignored message from user %s", user.id if user else None)
-        return None
-
-
 async def reminder_loop(bot: Bot, store: Store) -> None:
     while True:
         try:
@@ -62,7 +45,7 @@ async def reminder_loop(bot: Bot, store: Store) -> None:
                 try:
                     await bot.send_message(chat_id, f"⏰ یادآوری: {text}")
                     store.mark_done(reminder_id)
-                except TelegramForbiddenError:
+                except Forbidden:
                     store.mark_done(reminder_id)  # user blocked the bot, do not retry forever
                 except Exception:
                     log.exception("could not send reminder %s, will retry", reminder_id)
@@ -71,89 +54,139 @@ async def reminder_loop(bot: Bot, store: Store) -> None:
         await asyncio.sleep(15)
 
 
-async def delete_webhook_with_retry(bot: Bot) -> None:
-    for attempt in range(3):
-        try:
-            await bot.delete_webhook(drop_pending_updates=True)
-            return
-        except TelegramServerError:
-            if attempt == 2:
-                raise
-            delay = attempt + 1
-            log.warning("Telegram server error while deleting webhook; retrying in %s second(s)", delay)
-            await asyncio.sleep(delay)
+async def refresh_typing_action(bot: Bot, chat_id: int) -> None:
+    while True:
+        await asyncio.sleep(4)
+        await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
 
-def build_dispatcher(settings, agent: Agent, store: Store) -> Dispatcher:
-    dp = Dispatcher()
-    dp.message.outer_middleware(AllowedUsersOnly(settings.allowed_user_ids))
-    locks: dict[int, asyncio.Lock] = {}
-
-    @dp.message(Command("id"))
-    async def cmd_id(message: Message):
-        await message.answer(f"آی‌دی عددی تلگرام شما: {message.from_user.id}")
-
-    @dp.message(CommandStart())
-    async def cmd_start(message: Message):
-        await message.answer(
-            "سلام! من دستیار خصوصی شما هستم. هر چی خواستی بپرس.\n\n"
-            "/reset حافظه‌ی این گفتگو رو پاک می‌کنه\n"
-            "/id آی‌دی عددی شما رو نشون می‌ده"
+def build_application(settings, agent: Agent, store: Store, bot: Bot | None = None) -> Application:
+    if bot is None:
+        bot = Bot(
+            token=settings.telegram_token,
+            request=HTTPXRequest(proxy=settings.proxy_url),
+            get_updates_request=HTTPXRequest(proxy=settings.proxy_url),
         )
 
-    @dp.message(Command("reset"))
-    async def cmd_reset(message: Message):
-        store.reset(message.chat.id)
-        await message.answer("حافظه‌ی این گفتگو پاک شد.")
+    async def start_reminders(application: Application) -> None:
+        application.bot_data["reminders_task"] = asyncio.create_task(
+            reminder_loop(application.bot, store), name="reminder_loop"
+        )
 
-    @dp.message(Command("chatid"))
-    async def cmd_chatid(message: Message):
-        await message.answer(f"Group chat ID: {message.chat.id}")
+    async def stop_reminders(application: Application) -> None:
+        task = application.bot_data.get("reminders_task")
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
-    @dp.message(Command("status"))
-    async def cmd_status(message: Message):
-        await message.answer(agent.status_text())
+    app = (
+        ApplicationBuilder()
+        .bot(bot)
+        .post_init(start_reminders)
+        .post_stop(stop_reminders)
+        .build()
+    )
+    authorized = filters.User(user_id=settings.allowed_user_ids)
+    locks: dict[int, asyncio.Lock] = {}
 
-    @dp.message(F.text & ~F.text.startswith("/"))
-    async def on_text(message: Message):
+    async def log_unauthorized(update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.effective_message
+        user = update.effective_user
+        if user and user.id in settings.allowed_user_ids:
+            return
+        if message and message.text and message.text.strip():
+            command = message.text.split(maxsplit=1)[0].split("@", 1)[0]
+            if command == "/id":
+                return
+        log.warning("ignored message from user %s", user.id if user else None)
+
+    async def cmd_id(update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.effective_message
+        user = update.effective_user
+        if message and user:
+            await message.reply_text(f"آی‌دی عددی تلگرام شما: {user.id}", do_quote=True)
+
+    async def cmd_start(update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.effective_message
+        if message:
+            await message.reply_text(
+                "سلام! من دستیار خصوصی شما هستم. هر چی خواستی بپرس.\n\n"
+                "/reset حافظه‌ی این گفتگو رو پاک می‌کنه\n"
+                "/id آی‌دی عددی شما رو نشون می‌ده",
+                do_quote=True,
+            )
+
+    async def cmd_reset(update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.effective_message
+        if message:
+            store.reset(message.chat_id)
+            await message.reply_text("حافظه‌ی این گفتگو پاک شد.", do_quote=True)
+
+    async def cmd_chatid(update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.effective_message
+        if message:
+            await message.reply_text(f"Group chat ID: {message.chat_id}", do_quote=True)
+
+    async def cmd_status(update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.effective_message
+        if message:
+            await message.reply_text(agent.status_text(), do_quote=True)
+
+    async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.effective_message
+        user = update.effective_user
+        if message is None or user is None or message.text is None:
+            return
         if message.chat.type != "private":
             reply = message.reply_to_message
-            if reply is None or reply.from_user is None or reply.from_user.id != message.bot.id:
+            if reply is None or reply.from_user is None or reply.from_user.id != context.bot.id:
                 return
 
-        lock = locks.setdefault(message.chat.id, asyncio.Lock())
+        lock = locks.setdefault(message.chat_id, asyncio.Lock())
         async with lock:
-            async with ChatActionSender.typing(bot=message.bot, chat_id=message.chat.id):
+            await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.TYPING)
+            typing_task = asyncio.create_task(
+                refresh_typing_action(context.bot, message.chat_id),
+                name=f"typing:{message.chat_id}",
+            )
+            try:
                 try:
-                    answer = await agent.reply(message.chat.id, message.from_user.first_name or "دوست من", message.text)
+                    answer = await agent.reply(message.chat_id, user.first_name or "دوست من", message.text)
                 except Exception:
                     log.exception("agent error")
                     answer = "یه مشکلی پیش اومد (احتمالاً اتصال یا کلید API). دوباره امتحان کن."
+            finally:
+                typing_task.cancel()
+                try:
+                    await typing_task
+                except asyncio.CancelledError:
+                    pass
             for chunk in split_message(answer):
-                await message.reply(chunk)
+                await message.reply_text(chunk, do_quote=True)
 
-    return dp
+    app.add_handler(MessageHandler(filters.ALL, log_unauthorized), group=-1)
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("start", cmd_start, filters=authorized))
+    app.add_handler(CommandHandler("reset", cmd_reset, filters=authorized))
+    app.add_handler(CommandHandler("chatid", cmd_chatid, filters=authorized))
+    app.add_handler(CommandHandler("status", cmd_status, filters=authorized))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & authorized, on_text))
+    return app
 
 
-async def main() -> None:
+def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     settings = load_settings()
     store = Store(settings.db_path)
     agent = Agent(settings, store)
 
-    session = AiohttpSession(proxy=settings.proxy_url) if settings.proxy_url else AiohttpSession()
-    bot = Bot(token=settings.telegram_token, session=session)
-    dp = build_dispatcher(settings, agent, store)
-
-    reminders = asyncio.create_task(reminder_loop(bot, store))
-    try:
-        await delete_webhook_with_retry(bot)
-        log.info("bot started")
-        await dp.start_polling(bot)
-    finally:
-        reminders.cancel()
-        await bot.session.close()
+    app = build_application(settings, agent, store)
+    log.info("starting bot")
+    app.run_polling(drop_pending_updates=True, bootstrap_retries=2)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

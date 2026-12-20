@@ -1,40 +1,54 @@
-"""Offline test of the Telegram handlers using a fake network session."""
+"""Offline tests of the Telegram handlers using a fake request."""
 import asyncio
+import json
 import sys
 from pathlib import Path
 
-import pytest
+from telegram import Bot, Update
+from telegram.request import BaseRequest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from aiogram import Bot
-from aiogram.client.session.base import BaseSession
-from aiogram.exceptions import TelegramServerError
-from aiogram.methods import DeleteWebhook
-from aiogram.methods import TelegramMethod
-from aiogram.types import Update
-
-from bot import build_dispatcher, delete_webhook_with_retry
+from bot import build_application
 from store import Store
 from test_agent import make_settings
 
 TOKEN = "123456789:AAH1234567890abcdefghijklmnopqrstuv"
 
 
-class RecordingSession(BaseSession):
+class RecordingRequest(BaseRequest):
     def __init__(self):
-        super().__init__()
         self.sent = []
 
-    async def close(self):
+    @property
+    def read_timeout(self):
+        return 5
+
+    async def initialize(self):
         pass
 
-    async def stream_content(self, *args, **kwargs):
-        raise NotImplementedError
+    async def shutdown(self):
+        pass
 
-    async def make_request(self, bot, method: TelegramMethod, timeout=None):
-        self.sent.append(method)
-        return {"message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}} if type(method).__name__ == "SendMessage" else True
+    async def do_request(self, url, method, request_data=None, **kwargs):
+        endpoint = url.rsplit("/", 1)[-1]
+        parameters = request_data.parameters if request_data else {}
+        if endpoint == "getMe":
+            result = {"id": 123456789, "is_bot": True, "first_name": "Bot", "username": "test_bot"}
+        elif endpoint == "sendMessage":
+            self.sent.append(parameters)
+            chat_id = int(parameters["chat_id"])
+            result = {
+                "message_id": len(self.sent),
+                "date": 0,
+                "chat": {"id": chat_id, "type": "private" if chat_id > 0 else "group"},
+                "from": {"id": 123456789, "is_bot": True, "first_name": "Bot"},
+                "text": parameters["text"],
+            }
+        else:
+            result = True
+        response = json.dumps({"ok": True, "result": result}).encode()
+        return 200, response
 
 
 class FakeAgent:
@@ -46,7 +60,7 @@ class FakeAgent:
         return "پاسخ تست"
 
 
-def update(update_id, user_id, text, *, chat_type="private", chat_id=None, reply_to=None, reply_from_id=123456789):
+def update(bot, update_id, user_id, text, *, chat_type="private", chat_id=None, reply_to=None, reply_from_id=123456789):
     chat_id = user_id if chat_id is None else chat_id
     message = {
         "message_id": update_id,
@@ -64,55 +78,52 @@ def update(update_id, user_id, text, *, chat_type="private", chat_id=None, reply
             "from": {"id": reply_from_id, "is_bot": True, "first_name": "Bot"},
             "text": "Bot message",
         }
-    return Update.model_validate(
-        {
-            "update_id": update_id,
-            "message": message,
-        }
-    )
+    return Update.de_json({"update_id": update_id, "message": message}, bot)
 
 
-def test_allow_list_and_handlers(tmp_path):
+def make_application(tmp_path):
     settings = make_settings(tmp_path)  # allowed user id is 1
     store = Store(settings.db_path)
     agent = FakeAgent()
-    session = RecordingSession()
-    bot = Bot(token=TOKEN, session=session)
-    dp = build_dispatcher(settings, agent, store)
+    request = RecordingRequest()
+    bot = Bot(token=TOKEN, request=request, get_updates_request=request)
+    app = build_application(settings, agent, store, bot=bot)
+    return app, agent, request
+
+
+def test_allow_list_and_handlers(tmp_path):
+    app, agent, request = make_application(tmp_path)
 
     async def scenario():
-        await dp.feed_update(bot, update(1, 1, "سلام"))      # allowed user chats
-        await dp.feed_update(bot, update(2, 999, "سلام"))    # stranger is ignored
-        await dp.feed_update(bot, update(3, 999, "/start"))  # stranger /start is ignored
-        await dp.feed_update(bot, update(4, 999, "/id"))     # stranger may ask for their id
-        await dp.feed_update(bot, update(5, 1, "/reset"))    # allowed user resets memory
+        await app.initialize()
+        await app.process_update(update(app.bot, 1, 1, "سلام"))      # allowed user chats
+        await app.process_update(update(app.bot, 2, 999, "سلام"))    # stranger is ignored
+        await app.process_update(update(app.bot, 3, 999, "/start"))  # stranger /start is ignored
+        await app.process_update(update(app.bot, 4, 999, "/id"))     # stranger may ask for their id
+        await app.process_update(update(app.bot, 5, 1, "/reset"))    # allowed user resets memory
+        await app.shutdown()
 
     asyncio.run(scenario())
 
     assert agent.calls == [(1, "Tester", "سلام")]
-    texts = [method.text for method in session.sent if type(method).__name__ == "SendMessage"]
+    texts = [message["text"] for message in request.sent]
     assert texts[0] == "پاسخ تست"
-    assert any("999" in t for t in texts)
-    assert any("پاک شد" in t for t in texts)
+    assert any("999" in text for text in texts)
+    assert any("پاک شد" in text for text in texts)
     assert len(texts) == 3  # nothing was sent to the stranger except the /id answer
 
 
 def test_group_answers_only_to_replies_to_this_bot(tmp_path):
-    settings = make_settings(tmp_path)
-    store = Store(settings.db_path)
-    agent = FakeAgent()
-    session = RecordingSession()
-    bot = Bot(token=TOKEN, session=session)
-    dp = build_dispatcher(settings, agent, store)
+    app, agent, request = make_application(tmp_path)
 
     async def scenario():
-        await dp.feed_update(
-            bot,
-            update(1, 1, "normal group message", chat_type="group", chat_id=-10042),
+        await app.initialize()
+        await app.process_update(
+            update(app.bot, 1, 1, "normal group message", chat_type="group", chat_id=-10042),
         )
-        await dp.feed_update(
-            bot,
+        await app.process_update(
             update(
+                app.bot,
                 2,
                 1,
                 "reply to another bot",
@@ -122,56 +133,26 @@ def test_group_answers_only_to_replies_to_this_bot(tmp_path):
                 reply_from_id=987654321,
             ),
         )
-        await dp.feed_update(
-            bot,
-            update(3, 1, "reply to this bot", chat_type="group", chat_id=-10042, reply_to=91),
+        await app.process_update(
+            update(app.bot, 3, 1, "reply to this bot", chat_type="group", chat_id=-10042, reply_to=91),
         )
+        await app.shutdown()
 
     asyncio.run(scenario())
 
     assert agent.calls == [(-10042, "Tester", "reply to this bot")]
-    send_message = next(method for method in session.sent if type(method).__name__ == "SendMessage")
-    reply_parameters = getattr(send_message, "reply_parameters", None)
-    reply_message_id = (
-        reply_parameters.message_id if reply_parameters is not None
-        else getattr(send_message, "reply_to_message_id", None)
-    )
-    assert reply_message_id == 3
+    assert request.sent[0]["reply_parameters"]["message_id"] == 3
 
 
-def test_delete_webhook_retries_server_errors(monkeypatch):
-    class FakeBot:
-        def __init__(self):
-            self.calls = 0
+def test_reminder_task_stops_with_application(tmp_path):
+    app, _, _ = make_application(tmp_path)
 
-        async def delete_webhook(self, drop_pending_updates):
-            self.calls += 1
-            if self.calls < 3:
-                raise TelegramServerError(method=DeleteWebhook(), message="Bad Gateway")
+    async def scenario():
+        await app.initialize()
+        await app.post_init(app)
+        task = app.bot_data["reminders_task"]
+        await app.post_stop(app)
+        assert task.cancelled()
+        await app.shutdown()
 
-    delays = []
-
-    async def fake_sleep(delay):
-        delays.append(delay)
-
-    bot = FakeBot()
-    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
-
-    asyncio.run(delete_webhook_with_retry(bot))
-
-    assert bot.calls == 3
-    assert delays == [1, 2]
-
-
-def test_delete_webhook_reraises_after_retry_limit(monkeypatch):
-    class FakeBot:
-        async def delete_webhook(self, drop_pending_updates):
-            raise TelegramServerError(method=DeleteWebhook(), message="Bad Gateway")
-
-    async def fake_sleep(delay):
-        pass
-
-    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
-
-    with pytest.raises(TelegramServerError):
-        asyncio.run(delete_webhook_with_retry(FakeBot()))
+    asyncio.run(scenario())
