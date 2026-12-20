@@ -18,6 +18,7 @@ class Provider:
     api_key: str
     base_url: str
     model: str
+    max_tokens: int | None = None  # cap on the length of one answer (some free tiers need it)
 
 
 @dataclass(frozen=True)
@@ -36,10 +37,11 @@ class Settings:
     fallbacks: tuple = ()  # tuple[Provider, ...], tried in order when the primary fails
     provider_cooldown: int = 900  # seconds to skip a provider after a rate limit
     show_fallback_notice: bool = True
+    llm_max_tokens: int | None = None
 
     @property
     def providers(self) -> list[Provider]:
-        primary = Provider(self.llm_name, self.llm_api_key, self.llm_base_url, self.llm_model)
+        primary = Provider(self.llm_name, self.llm_api_key, self.llm_base_url, self.llm_model, self.llm_max_tokens)
         return [primary, *self.fallbacks]
 
 
@@ -49,6 +51,11 @@ def _parse_ids(value: str) -> frozenset:
         if part:
             ids.add(int(part))
     return frozenset(ids)
+
+
+def _optional_int(name: str) -> int | None:
+    value = os.getenv(name, "").strip()
+    return int(value) if value else None
 
 
 def _load_fallbacks() -> tuple:
@@ -64,7 +71,7 @@ def _load_fallbacks() -> tuple:
         if not base_url or not model:
             raise SystemExit(f"{prefix}API_KEY is set, so {prefix}BASE_URL and {prefix}MODEL are required.")
         name = os.getenv(prefix + "NAME", "").strip() or f"fallback{n}"
-        providers.append(Provider(name, api_key, base_url, model))
+        providers.append(Provider(name, api_key, base_url, model, _optional_int(prefix + "MAX_TOKENS")))
     return tuple(providers)
 
 
@@ -97,4 +104,5 @@ def load_settings() -> Settings:
         fallbacks=_load_fallbacks(),
         provider_cooldown=int(os.getenv("PROVIDER_COOLDOWN_SECONDS", "900")),
         show_fallback_notice=os.getenv("SHOW_FALLBACK_NOTICE", "1").strip() not in ("0", "false", "no"),
+        llm_max_tokens=_optional_int("LLM_MAX_TOKENS"),
     )

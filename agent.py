@@ -41,6 +41,7 @@ class ProviderClient:
     name: str
     model: str
     client: object
+    max_tokens: int | None = None
 
 
 def make_client(provider: Provider, proxy_url: str | None):
@@ -84,8 +85,22 @@ def portable_messages(messages: list[dict]) -> list[dict]:
     return clean
 
 
+def retry_after_seconds(exc: Exception) -> int | None:
+    """Seconds the server asked us to wait (Retry-After header), if it sent one."""
+    response = getattr(exc, "response", None)
+    value = response.headers.get("retry-after") if response is not None else None
+    try:
+        return int(float(value)) if value is not None else None
+    except ValueError:
+        return None
+
+
 def cooldown_for(exc: Exception, rate_limit_seconds: int) -> int:
     if isinstance(exc, openai.RateLimitError):
+        # Per-minute limits recover quickly: trust the server's hint when it gives one.
+        hint = retry_after_seconds(exc)
+        if hint is not None:
+            return min(max(hint + 1, 5), rate_limit_seconds)
         return rate_limit_seconds
     if isinstance(exc, (openai.AuthenticationError, openai.PermissionDeniedError, openai.NotFoundError)):
         return COOLDOWN_AUTH
@@ -101,10 +116,11 @@ class Agent:
         if providers is not None:
             self.providers = providers
         elif client is not None:
-            self.providers = [ProviderClient(settings.llm_name, settings.llm_model, client)]
+            self.providers = [ProviderClient(settings.llm_name, settings.llm_model, client, settings.llm_max_tokens)]
         else:
             self.providers = [
-                ProviderClient(p.name, p.model, make_client(p, settings.proxy_url)) for p in settings.providers
+                ProviderClient(p.name, p.model, make_client(p, settings.proxy_url), p.max_tokens)
+                for p in settings.providers
             ]
         self.skip_until: dict[str, float] = {}
         self.last_provider: str | None = None
@@ -121,9 +137,10 @@ class Agent:
         for provider in candidates:
             # Only the provider that wrote the tool calls may see its own extra fields.
             payload = messages if provider.name == produced_by else portable_messages(messages)
+            options = {"max_tokens": provider.max_tokens} if provider.max_tokens else {}
             try:
                 response = await provider.client.chat.completions.create(
-                    model=provider.model, messages=payload, tools=TOOLS
+                    model=provider.model, messages=payload, tools=TOOLS, **options
                 )
             except openai.APIError as exc:
                 last_error = exc

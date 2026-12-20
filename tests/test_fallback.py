@@ -132,6 +132,40 @@ def test_bad_key_gets_long_cooldown(tmp_path):
     assert agent.skip_until["gemini"] > __import__("time").monotonic() + 3000
 
 
+def test_max_tokens_is_sent_only_when_configured(tmp_path):
+    primary = ScriptedLLM([Msg(content="a")])
+    backup = ScriptedLLM([])
+    settings = make_settings(tmp_path)
+    agent = Agent(
+        settings,
+        Store(settings.db_path),
+        providers=[ProviderClient("gemini", "g", primary), ProviderClient("groq", "q", backup, 600)],
+    )
+    asyncio.run(agent.reply(1, "Ali", "hi"))
+    assert "max_tokens" not in primary.calls[0]
+
+    limited = ScriptedLLM([Msg(content="b")])
+    agent.providers = [ProviderClient("groq", "q", limited, 600)]
+    asyncio.run(agent.reply(1, "Ali", "hi"))
+    assert limited.calls[0]["max_tokens"] == 600
+
+
+def test_retry_after_header_shortens_the_cooldown(tmp_path):
+    error = api_error(openai.RateLimitError, 429)
+    error.response.headers["retry-after"] = "20"
+    primary = ScriptedLLM([error])
+    backup = ScriptedLLM([Msg(content="ok")])
+    agent, _ = make_agent(tmp_path, primary, backup)
+
+    asyncio.run(agent.reply(1, "Ali", "hi"))
+    remaining = agent.skip_until["gemini"] - __import__("time").monotonic()
+    assert 15 < remaining <= 21  # about 20 seconds, not the 15 minute default
+
+    plain = api_error(openai.RateLimitError, 429)  # no hint: default cooldown
+    from agent import cooldown_for
+    assert cooldown_for(plain, 900) == 900
+
+
 def test_status_text(tmp_path):
     primary = ScriptedLLM([api_error(openai.RateLimitError, 429)])
     backup = ScriptedLLM([Msg(content="ok")])
