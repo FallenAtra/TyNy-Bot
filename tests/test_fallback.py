@@ -11,8 +11,9 @@ import openai
 import pytest
 
 import config
-from agent import Agent, ProviderClient, portable_messages
+from agent import Agent, ProviderClient, build_system_prompt, portable_messages
 from store import Store
+from tools import ToolContext
 from test_agent import Msg, make_settings, tool_call
 
 
@@ -47,6 +48,18 @@ def make_agent(tmp_path, primary, backup):
         providers=[ProviderClient("gemini", "g-model", primary), ProviderClient("groq", "q-model", backup)],
     )
     return agent, store
+
+
+def test_fallback_receives_same_system_prompt(tmp_path):
+    primary = ScriptedLLM([api_error(openai.RateLimitError, 429)])
+    backup = ScriptedLLM([Msg(content="from Groq")])
+    agent, store = make_agent(tmp_path, primary, backup)
+    prompt = build_system_prompt("Ali", ToolContext(chat_id=1, store=store, settings=agent.settings))
+    messages = [{"role": "system", "content": prompt}, {"role": "user", "content": "hi"}]
+
+    asyncio.run(agent._complete(messages, produced_by=None))
+
+    assert next(m["content"] for m in backup.calls[0]["messages"] if m["role"] == "system") == prompt
 
 
 def test_falls_back_on_rate_limit_and_skips_primary_afterwards(tmp_path):
