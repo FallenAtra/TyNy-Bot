@@ -181,27 +181,28 @@ class Agent:
             used_fallback = used_fallback or provider_name != self.providers[0].name
             message = response.choices[0].message
 
-            if not message.tool_calls:
-                answer = (message.content or "").strip() or "جوابی برای این نداشتم، یه جور دیگه بپرس."
-                # Only the plain conversation is remembered, not the tool traffic or the notice.
-                self.store.add_message(chat_id, "user", text)
-                self.store.add_message(chat_id, "assistant", answer)
-            if used_fallback and self.settings.show_fallback_notice:
-               answer         
-            return answer
+            if message.tool_calls:
+                produced_by = provider_name
+                messages.append(message.model_dump(exclude_none=True))
+                for call in message.tool_calls:
+                    log.info("tool call: %s %s", call.function.name, call.function.arguments)
+                    result = await run_tool(call.function.name, call.function.arguments, ctx)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.id,
+                            "name": call.function.name,
+                            "content": result,
+                        }
+                    )
+                continue
 
-            produced_by = provider_name
-            messages.append(message.model_dump(exclude_none=True))
-            for call in message.tool_calls:
-                log.info("tool call: %s %s", call.function.name, call.function.arguments)
-                result = await run_tool(call.function.name, call.function.arguments, ctx)
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.id,
-                        "name": call.function.name,
-                        "content": result,
-                    }
-                )
+            answer = (message.content or "").strip() or "lmao"
+            # Only the plain conversation is remembered, not the tool traffic or the notice.
+            self.store.add_message(chat_id, "user", text)
+            self.store.add_message(chat_id, "assistant", answer)
+            if used_fallback and self.settings.show_fallback_notice:
+                answer = f"{answer}\n\n({provider_name})"
+            return answer
 
         return "برای این سؤال بیش از حد از ابزارها استفاده شد. سؤال رو ساده‌تر یا کوتاه‌تر بپرس."
