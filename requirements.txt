@@ -1,0 +1,7 @@
+python-telegram-bot>=22.8,<23
+openai>=1.40
+httpx[socks]
+ddgs
+python-dotenv
+jdatetime
+tzdata
