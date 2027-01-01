@@ -45,7 +45,7 @@ def make_agent(tmp_path, primary, backup):
     agent = Agent(
         settings,
         store,
-        providers=[ProviderClient("gemini", "g-model", primary), ProviderClient("groq", "q-model", backup)],
+        providers=[ProviderClient("primary", "p-model", primary), ProviderClient("groq", "q-model", backup)],
     )
     return agent, store
 
@@ -85,7 +85,7 @@ def test_primary_is_tried_again_after_cooldown(tmp_path):
     agent, _ = make_agent(tmp_path, primary, backup)
 
     asyncio.run(agent.reply(1, "Ali", "one"))
-    agent.skip_until["gemini"] = 0  # cooldown is over
+    agent.skip_until["primary"] = 0  # cooldown is over
     answer = asyncio.run(agent.reply(1, "Ali", "two"))
 
     assert answer == "primary is back"  # no notice for the primary model
@@ -123,7 +123,7 @@ def test_provider_keeps_its_own_fields_when_it_continues_the_turn(tmp_path):
 
     assert asyncio.run(agent.reply(1, "Ali", "2+2?")) == "four"
     assistant = [m for m in primary.calls[1]["messages"] if m["role"] == "assistant"][0]
-    assert "extra_content" in assistant  # Gemini needs its signatures back
+    assert "extra_content" in assistant  # Provider-specific fields are preserved.
     assert backup.calls == []
 
 
@@ -142,25 +142,23 @@ def test_bad_key_gets_long_cooldown(tmp_path):
     backup = ScriptedLLM([Msg(content="ok")])
     agent, _ = make_agent(tmp_path, primary, backup)
     asyncio.run(agent.reply(1, "Ali", "hi"))
-    assert agent.skip_until["gemini"] > __import__("time").monotonic() + 3000
+    assert agent.skip_until["primary"] > __import__("time").monotonic() + 3000
 
 
-def test_max_tokens_is_sent_only_when_configured(tmp_path):
+def test_token_limit_is_not_sent_to_any_provider(tmp_path):
     primary = ScriptedLLM([Msg(content="a")])
-    backup = ScriptedLLM([])
+    backup = ScriptedLLM([Msg(content="b")])
     settings = make_settings(tmp_path)
     agent = Agent(
         settings,
         Store(settings.db_path),
-        providers=[ProviderClient("gemini", "g", primary), ProviderClient("groq", "q", backup, 600)],
+        providers=[ProviderClient("primary", "p", primary), ProviderClient("groq", "q", backup)],
     )
     asyncio.run(agent.reply(1, "Ali", "hi"))
-    assert "max_tokens" not in primary.calls[0]
 
-    limited = ScriptedLLM([Msg(content="b")])
-    agent.providers = [ProviderClient("groq", "q", limited, 600)]
+    agent.providers = [ProviderClient("groq", "q", backup)]
     asyncio.run(agent.reply(1, "Ali", "hi"))
-    assert limited.calls[0]["max_tokens"] == 600
+    assert all("max_tokens" not in call for call in primary.calls + backup.calls)
 
 
 def test_retry_after_header_shortens_the_cooldown(tmp_path):
@@ -171,7 +169,7 @@ def test_retry_after_header_shortens_the_cooldown(tmp_path):
     agent, _ = make_agent(tmp_path, primary, backup)
 
     asyncio.run(agent.reply(1, "Ali", "hi"))
-    remaining = agent.skip_until["gemini"] - __import__("time").monotonic()
+    remaining = agent.skip_until["primary"] - __import__("time").monotonic()
     assert 15 < remaining <= 21  # about 20 seconds, not the 15 minute default
 
     plain = api_error(openai.RateLimitError, 429)  # no hint: default cooldown
@@ -185,7 +183,23 @@ def test_status_text(tmp_path):
     agent, _ = make_agent(tmp_path, primary, backup)
     asyncio.run(agent.reply(1, "Ali", "hi"))
     text = agent.status_text()
-    assert "gemini" in text and "groq" in text and "آخرین جواب از: groq" in text
+    assert "primary" in text and "groq" in text and "آخرین جواب از: groq" in text
+
+
+def test_settings_default_to_groq(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_TOKEN", "test-token")
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("ALLOWED_USER_IDS", "1")
+    for name in ("LLM_BASE_URL", "LLM_MODEL", "LLM_NAME"):
+        monkeypatch.delenv(name, raising=False)
+    for number in range(1, config.MAX_FALLBACKS + 1):
+        monkeypatch.delenv(f"LLM_FALLBACK_{number}_API_KEY", raising=False)
+
+    settings = config.load_settings()
+
+    assert settings.llm_base_url == "https://api.groq.com/openai/v1"
+    assert settings.llm_model == "qwen/qwen3.8-27b"
+    assert settings.providers[0].name == "groq"
 
 
 def test_fallbacks_are_read_from_env(monkeypatch):

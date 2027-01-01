@@ -26,7 +26,8 @@ def build_system_prompt(user_name: str, ctx: ToolContext) -> str:
     now = current_time(ctx)
     return (
         f"You are a private personal assistant chatting with {user_name} on Telegram. "
-        "Reply in Persian (Farsi) in an unfriendly, cruel, depressed, mostly agressive and not very long style. "
+        "Reply in Persian (Farsi) in an unfriendly, cruel, depressed, mostly agressive style. "
+        "Be concise but give complete answers; do not reply with only a word or letter unless that fully answers the question. "
         "Write plain text only: no Markdown, no asterisks, no hashtags, no backticks. "
         "Use the calculator tool for any arithmetic, current_time for the date and time, "
         "web_search for news or anything that may have changed recently, and set_reminder for reminders. "
@@ -41,7 +42,6 @@ class ProviderClient:
     name: str
     model: str
     client: object
-    max_tokens: int | None = None
 
 
 def make_client(provider: Provider, proxy_url: str | None):
@@ -55,8 +55,8 @@ def make_client(provider: Provider, proxy_url: str | None):
 def portable_messages(messages: list[dict]) -> list[dict]:
     """Copy of the conversation with only standard OpenAI fields.
 
-    Provider-specific extras (for example Gemini's thought signatures in
-    `extra_content`) are dropped so another provider accepts the history.
+    Provider-specific extras (such as thought signatures in `extra_content`)
+    are dropped so another provider accepts the history.
     """
     clean = []
     for msg in messages:
@@ -116,10 +116,10 @@ class Agent:
         if providers is not None:
             self.providers = providers
         elif client is not None:
-            self.providers = [ProviderClient(settings.llm_name, settings.llm_model, client, settings.llm_max_tokens)]
+            self.providers = [ProviderClient(settings.llm_name, settings.llm_model, client)]
         else:
             self.providers = [
-                ProviderClient(p.name, p.model, make_client(p, settings.proxy_url), p.max_tokens)
+                ProviderClient(p.name, p.model, make_client(p, settings.proxy_url))
                 for p in settings.providers
             ]
         self.skip_until: dict[str, float] = {}
@@ -137,10 +137,9 @@ class Agent:
         for provider in candidates:
             # Only the provider that wrote the tool calls may see its own extra fields.
             payload = messages if provider.name == produced_by else portable_messages(messages)
-            options = {"max_tokens": provider.max_tokens} if provider.max_tokens else {}
             try:
                 response = await provider.client.chat.completions.create(
-                    model=provider.model, messages=payload, tools=TOOLS, **options
+                    model=provider.model, messages=payload, tools=TOOLS
                 )
             except openai.APIError as exc:
                 last_error = exc

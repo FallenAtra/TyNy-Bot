@@ -11,14 +11,14 @@ It is private: only the Telegram user ids listed in `.env` can use it.
 - `web_search`: web and news search through DuckDuckGo
 - Reminders: "remind me in 20 minutes to ..." (stored in SQLite, survive restarts)
 
-The LLM is called through the OpenAI-compatible API, so the same code works with
-Gemini (default), OpenAI, OpenRouter and others: only `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY` change.
+The LLM is called through the OpenAI-compatible API. Groq is the default; other compatible providers
+can be selected by changing `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY`.
 
 ## Setup
 
 1. Python 3.11 or newer.
 2. Create a bot with [@BotFather](https://t.me/BotFather) and copy the token.
-3. Get an API key, for example a free Gemini key from <https://aistudio.google.com/apikey>.
+3. Get a Groq API key from <https://console.groq.com/keys>.
 4. Install and configure:
 
 ```
@@ -31,7 +31,7 @@ copy .env.example .env          # Linux/macOS: cp .env.example .env
 5. Fill `TELEGRAM_TOKEN` and `LLM_API_KEY` in `.env`, then run `python bot.py`.
 6. Send `/id` to your bot, put the number in `ALLOWED_USER_IDS` (comma separated for more people) and restart.
 
-Check the current model name in Google AI Studio and set `LLM_MODEL` if the default is not available.
+Check the current model name in Groq's model list and set `LLM_MODEL` if the default is not available.
 
 If Telegram or the LLM API is blocked on your network, use a VPN that routes all traffic.
 If your VPN app only exposes a local proxy, set `PROXY_URL` (for example `socks5://127.0.0.1:10808`).
